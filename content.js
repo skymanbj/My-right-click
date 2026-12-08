@@ -271,6 +271,31 @@
         }
     });
 
+    // 记录右键点击或聚焦的输入框（供「生成UUID」精准定位光标处，支持 Shadow DOM）
+    function isEditableElement(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.isContentEditable) return true;
+        if (el.tagName === 'TEXTAREA') return !el.disabled && !el.readOnly;
+        if (el.tagName === 'INPUT') {
+            const type = (el.type || 'text').toLowerCase();
+            const nonText = ['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden', 'range', 'color'];
+            return !nonText.includes(type) && !el.disabled && !el.readOnly;
+        }
+        return false;
+    }
+
+    document.addEventListener('contextmenu', function (e) {
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+        let found = null;
+        for (const node of path) {
+            if (isEditableElement(node)) {
+                found = node;
+                break;
+            }
+        }
+        window.__myRightLastEditable = found;
+    }, true);
+
     // 监听背景消息（如果需要）
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (request.type === 'hide_toolbar') hideToolbar();

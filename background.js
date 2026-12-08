@@ -1064,6 +1064,9 @@ function createMenus() {
 
         // 7. AI 模型 ID 提取
         safeCreate({ id: "ai_extract_model_ids", parentId: "m_main", title: "提取模型 ID", contexts: ["all"] });
+
+        // 8. 生成 UUID
+        safeCreate({ id: "gen_uuid", parentId: "m_main", title: "生成UUID", contexts: ["all"] });
     });
 }
 
@@ -1386,6 +1389,9 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
         case "copy_md":
             copyToMarkdown(tab.id, info.frameId, pageUrl, tab.title);
             break;
+        case "gen_uuid":
+            generateAndInsertUUID(tab && tab.id, info.frameId);
+            break;
     }
 });
 
@@ -1578,6 +1584,121 @@ async function translateText(text, targetLang = 'zh-CN') {
 
     console.error("[translateText] 所有翻译接口均失败");
     return "翻译接口连接失败，请稍后重试";
+}
+
+// --- 生成 UUID 并自动填入光标处 ---
+function generateUUIDv4() {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const h = Array.from(bytes, b => b.toString(16).padStart(2, "0"));
+    return `${h.slice(0, 4).join("")}-${h.slice(4, 6).join("")}-${h.slice(6, 8).join("")}-${h.slice(8, 10).join("")}-${h.slice(10, 16).join("")}`;
+}
+
+async function insertUUIDAtCursor(tabId, frameId, uuid) {
+    if (!tabId) return false;
+    try {
+        const target = typeof frameId === "number" ? { tabId, frameIds: [frameId] } : { tabId };
+        const results = await chrome.scripting.executeScript({
+            target,
+            func: (text) => {
+                const nonTextTypes = ["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden", "range", "color"];
+                const isEditable = (el) => {
+                    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+                    if (el.isContentEditable) return true;
+                    if (el.tagName === "TEXTAREA") return !el.disabled && !el.readOnly;
+                    if (el.tagName === "INPUT") {
+                        return !nonTextTypes.includes((el.type || "text").toLowerCase()) && !el.disabled && !el.readOnly;
+                    }
+                    return false;
+                };
+                const getDeepActiveElement = (root) => {
+                    let el = root && root.activeElement;
+                    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+                        el = el.shadowRoot.activeElement;
+                    }
+                    return el;
+                };
+
+                let el = isEditable(window.__myRightLastEditable) ? window.__myRightLastEditable : null;
+                if (!el) {
+                    const active = getDeepActiveElement(document);
+                    if (isEditable(active)) el = active;
+                }
+                if (!el) return false;
+
+                el.focus();
+
+                if (el.isContentEditable) {
+                    let ok = false;
+                    try { ok = document.execCommand("insertText", false, text); } catch (e) {}
+                    if (!ok) {
+                        const sel = window.getSelection();
+                        if (sel && sel.rangeCount > 0) {
+                            const range = sel.getRangeAt(0);
+                            range.deleteContents();
+                            const node = document.createTextNode(text);
+                            range.insertNode(node);
+                            range.setStartAfter(node);
+                            range.collapse(true);
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                            ok = true;
+                        }
+                    }
+                    return ok;
+                }
+
+                // <input> / <textarea>：优先 execCommand，兼容 React/Vue 及撤销栈
+                const prevVal = el.value;
+                let ok = false;
+                try { ok = document.execCommand("insertText", false, text); } catch (e) {}
+                if (ok && el.value !== prevVal) {
+                    return true;
+                }
+
+                // 兜底：使用原生 setter 写入并触发 input/change（兼容受控组件）
+                const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
+                const end = typeof el.selectionEnd === "number" ? el.selectionEnd : el.value.length;
+                const nextVal = el.value.slice(0, start) + text + el.value.slice(end);
+                const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                if (setter) {
+                    setter.call(el, nextVal);
+                } else {
+                    el.value = nextVal;
+                }
+                try { el.setSelectionRange(start + text.length, start + text.length); } catch (e) {}
+                el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+                return true;
+            },
+            args: [uuid]
+        });
+        return !!(results && results[0] && results[0].result);
+    } catch (e) {
+        console.warn("[gen_uuid] 插入失败:", e);
+        return false;
+    }
+}
+
+async function generateAndInsertUUID(tabId, frameId) {
+    const uuid = generateUUIDv4();
+    const inserted = await insertUUIDAtCursor(tabId, frameId, uuid);
+    if (inserted) {
+        notify("UUID 已填入", uuid);
+    } else {
+        const copied = await copyToClipboardOffscreen(uuid);
+        if (copied) {
+            notify("未检测到输入框，UUID 已复制", uuid);
+        } else {
+            notify("UUID 已生成", uuid);
+        }
+    }
 }
 
 // 确保在任何情况下加载时都尝试创建一次菜单
