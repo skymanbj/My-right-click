@@ -1510,6 +1510,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             sendResponse({ success: false, error: err.message });
         });
         return true; // 异步响应
+    } else if (request.type === 'get_shortcuts') {
+        chrome.commands.getAll().then(commands => {
+            const map = {};
+            for (const cmd of commands || []) {
+                if (cmd && cmd.name) map[cmd.name] = cmd.shortcut || '';
+            }
+            sendResponse({ ok: true, shortcuts: map });
+        }).catch(() => {
+            sendResponse({ ok: false, shortcuts: {} });
+        });
+        return true; // 异步响应
     }
 });
 
