@@ -444,12 +444,13 @@ async function getDomainIP(hostname) {
  * 核心复制控制 (MV3 标准离屏页面版)
  * 使用 Offscreen Document 彻底解决剪贴板写入稳定性问题
  */
-async function copyToClipboardOffscreen(text) {
+async function copyToClipboardOffscreen(text, allowEmpty = false) {
     console.log("[copyToClipboard] 开始，文本长度:", text?.length);
-    if (!text) {
+    if (!allowEmpty && !text) {
         console.log("[copyToClipboard] 文本为空，返回 false");
         return false;
     }
+    if (text === undefined || text === null) text = "";
 
     const offscreenUrl = chrome.runtime.getURL('offscreen.html');
     console.log("[copyToClipboard] 离屏页面 URL:", offscreenUrl);
@@ -1056,9 +1057,9 @@ function createMenus() {
         safeCreate({ id: "share_html", parentId: "m_share", title: "保存为本地 HTML 文件", contexts: ["selection", "page"] });
 
         // 6. 复制增强
-        safeCreate({ id: "m_copy_plus", parentId: "m_main", title: "复制增强", contexts: ["selection"] });
+        safeCreate({ id: "m_copy_plus", parentId: "m_main", title: "复制增强", contexts: ["all"] });
         safeCreate({ id: "copy_merge_add", parentId: "m_copy_plus", title: "加入合并复制", contexts: ["selection"] });
-        safeCreate({ id: "copy_merge_done", parentId: "m_copy_plus", title: "完成并清空内容", contexts: ["selection"] });
+        safeCreate({ id: "copy_merge_done", parentId: "m_copy_plus", title: "完成并清空内容", contexts: ["all"] });
         safeCreate({ id: "copy_md", parentId: "m_copy_plus", title: "复制为 Markdown 格式", contexts: ["selection"] });
 
         // 7. AI 模型 ID 提取
@@ -1074,9 +1075,75 @@ chrome.runtime.onStartup.addListener(() => {
     createMenus();
 });
 
+// 清空合并缓存与系统剪贴板
+async function clearMergeBufferAndClipboard(notifyTitle = "已清空") {
+    // 1. 清空插件内部合并缓存
+    await new Promise((resolve) => chrome.storage.local.set({ copyBuffer: [] }, resolve));
+
+    // 2. 优先在当前聚焦网页中清空系统剪贴板（最可靠，真正写入空串）
+    let cleared = false;
+    try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab && tab.id && tab.url && !/^(chrome|edge|about|chrome-extension|devtools|view-source):/i.test(tab.url)) {
+            const results = await chrome.scripting.executeScript({
+                target: { tabId: tab.id },
+                func: async () => {
+                    try {
+                        if (navigator.clipboard && navigator.clipboard.writeText) {
+                            await navigator.clipboard.writeText("");
+                            return true;
+                        }
+                    } catch (e) {}
+                    try {
+                        const ta = document.createElement("textarea");
+                        ta.value = " ";
+                        ta.style.position = "fixed";
+                        ta.style.opacity = "0";
+                        document.body.appendChild(ta);
+                        ta.focus();
+                        ta.select();
+                        const onCopy = (e) => {
+                            e.preventDefault();
+                            e.clipboardData.setData("text/plain", "");
+                        };
+                        document.addEventListener("copy", onCopy, { once: true });
+                        const ok = document.execCommand("copy");
+                        document.removeEventListener("copy", onCopy);
+                        document.body.removeChild(ta);
+                        return ok;
+                    } catch (e) {
+                        return false;
+                    }
+                }
+            });
+            cleared = !!(results && results[0] && results[0].result);
+        }
+    } catch (e) {
+        console.warn("[clearClipboard] 当前页清空失败，尝试离屏兜底:", e);
+    }
+
+    // 3. 若在 chrome:// 等受限页面，退回到离屏文档清空剪贴板
+    if (!cleared) {
+        cleared = await copyToClipboardOffscreen("", true);
+    }
+
+    if (cleared) {
+        notify(notifyTitle, "合并缓存和系统剪贴板已全部清空");
+    } else {
+        notify(notifyTitle, "合并缓存已清空（当前页面受限，系统剪贴板未能清空）");
+    }
+}
+
 // 快捷键命令监听
 chrome.commands.onCommand.addListener(async (command) => {
     console.log("快捷键被键盘触发:", command);
+
+    // 清空合并缓冲区和系统剪贴板
+    if (command === "copy-merge-done") {
+        console.log("[Command] 触发清空缓冲区与系统剪贴板");
+        await clearMergeBufferAndClipboard("快捷键：已清空");
+        return;
+    }
 
     try {
         // 1. 获取活动标签页
@@ -1124,16 +1191,6 @@ chrome.commands.onCommand.addListener(async (command) => {
                     });
                 });
                 break;
-
-            case "copy-merge-done":
-                console.log("[Command] 触发清空缓冲区");
-                chrome.storage.local.set({ copyBuffer: [] }, () => {
-                    console.log("[Command] 缓冲区已清空");
-                    notify("快捷键：已清空", "合并任务已重置，之前的缓存已彻底清除");
-                });
-                break;
-
-
 
             case "copy-md":
                 // Markdown 复制需要再次注入更复杂的脚本
@@ -1324,9 +1381,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
             }
             break;
         case "copy_merge_done":
-            chrome.storage.local.set({ copyBuffer: [] }, () => {
-                notify("已清空", "合并任务已完成");
-            });
+            clearMergeBufferAndClipboard("已清空");
             break;
         case "copy_md":
             copyToMarkdown(tab.id, info.frameId, pageUrl, tab.title);
@@ -1361,16 +1416,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             case 'share_html':
                 downloadHtmlPage(tab.id, 0, pageUrl, tab.title);
                 break;
-            case 'copy_merge_add':
+            case 'copy_merge_add': {
+                const cleanText = text.trim();
+                if (!cleanText) {
+                    sendResponse({ ok: false, reason: 'empty' });
+                    return;
+                }
                 chrome.storage.local.get({ copyBuffer: [] }, async (data) => {
-                    let buffer = data.copyBuffer;
-                    buffer.push(text.trim());
-                    const success = await copyToClipboardOffscreen(buffer.join("\r\n\r\n"));
-                    chrome.storage.local.set({ copyBuffer: buffer }, () => {
-                        if (success) notify("已合并", "当前共 " + buffer.length + " 段内容");
-                    });
+                    try {
+                        let buffer = Array.isArray(data.copyBuffer) ? data.copyBuffer : [];
+                        buffer.push(cleanText);
+                        const fullText = buffer.join("\r\n\r\n");
+                        const success = await copyToClipboardOffscreen(fullText);
+                        chrome.storage.local.set({ copyBuffer: buffer }, () => {
+                            if (success) {
+                                notify("已合并", "当前共 " + buffer.length + " 段内容");
+                            } else {
+                                notify("合并存入失败", "无法写入剪贴板，内容已保存在扩展存储中");
+                            }
+                            sendResponse({ ok: true, count: buffer.length, copied: !!success, fullText });
+                        });
+                    } catch (err) {
+                        console.error("[Toolbar copy_merge_add] 异常:", err);
+                        notify("合并复制异常", "错误: " + err.message);
+                        sendResponse({ ok: false, error: err.message });
+                    }
                 });
-                break;
+                return true; // 保持异步响应通道
+            }
             case 'qr_gen_sel':
                 openUrl("https://haoip.cn/qrcode?t=" + encodeURIComponent(text));
                 break;

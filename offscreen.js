@@ -23,11 +23,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 async function handleClipboardWrite(data) {
+    const text = typeof data === 'string' ? data : '';
     try {
         // 尝试现代 API
         if (navigator.clipboard && navigator.clipboard.writeText) {
             console.log("[Offscreen] 使用 navigator.clipboard");
-            await navigator.clipboard.writeText(data);
+            await navigator.clipboard.writeText(text);
             console.log("[Offscreen] navigator.clipboard 成功");
             return true;
         }
@@ -40,7 +41,24 @@ async function handleClipboardWrite(data) {
         const textArea = document.getElementById('temp-copy-area');
         if (textArea) {
             console.log("[Offscreen] 使用 execCommand");
-            textArea.value = data;
+            // 清空剪贴板时：空 textarea 无法触发有效 copy，需要用占位字符触发 copy 事件并写入空串
+            if (text === '') {
+                textArea.value = ' ';
+                window.focus();
+                textArea.focus();
+                textArea.select();
+                const onCopy = (e) => {
+                    e.preventDefault();
+                    e.clipboardData.setData('text/plain', '');
+                };
+                document.addEventListener('copy', onCopy, { once: true });
+                const success = document.execCommand('copy');
+                document.removeEventListener('copy', onCopy);
+                textArea.value = '';
+                console.log("[Offscreen] execCommand 清空结果:", success);
+                return success;
+            }
+            textArea.value = text;
             // 强行获取焦点和选中
             window.focus();
             textArea.focus();

@@ -1,7 +1,9 @@
-(function() {
+(function () {
     let toolbar = null;
     let shadow = null;
     let isToolbarCreated = false;
+    let lastSelText = '';
+    let addFeedbackTimer = null;
 
     // 创建工具栏并注入 Shadow DOM
     function createToolbar() {
@@ -10,7 +12,7 @@
             console.log('[Toolbar] 工具栏已存在，跳过创建');
             return;
         }
-        
+
         // 检查是否已存在容器
         const existingContainer = document.getElementById('my-right-click-toolbar-container');
         if (existingContainer) {
@@ -18,9 +20,9 @@
             existingContainer.style.display = 'none';
             return;
         }
-        
+
         isToolbarCreated = true;
-        
+
         const container = document.createElement('div');
         container.id = 'my-right-click-toolbar-container';
         container.style.position = 'absolute';
@@ -28,10 +30,10 @@
         document.body.appendChild(container);
 
         shadow = container.attachShadow({ mode: 'open' });
-        
+
         toolbar = document.createElement('div');
         toolbar.className = 'toolbar';
-        
+
         const style = document.createElement('style');
         style.textContent = `
             .toolbar {
@@ -109,7 +111,7 @@
                 to { opacity: 1; transform: translateY(0); }
             }
         `;
-        
+
         shadow.appendChild(style);
         shadow.appendChild(toolbar);
 
@@ -133,6 +135,11 @@
             b.id = btn.id;
             b.textContent = btn.text;
             if (btn.title) b.title = btn.title;
+            // 阻止 mousedown 默认行为，避免点击工具栏按钮时清空页面选区
+            b.onmousedown = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+            };
             b.onclick = (e) => {
                 e.stopPropagation();
                 handleAction(btn.action);
@@ -143,6 +150,10 @@
         const closeBtn = document.createElement('button');
         closeBtn.textContent = '×';
         closeBtn.className = 'close';
+        closeBtn.onmousedown = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+        };
         closeBtn.onclick = hideToolbar;
         toolbar.appendChild(closeBtn);
 
@@ -151,13 +162,18 @@
         resultDiv.id = 'trans-result';
         shadow.appendChild(resultDiv);
 
-        hideToolbar();
+        container.style.display = 'none';
     }
 
     function handleAction(action) {
-        const selText = window.getSelection().toString().trim();
-        
+        const selText = window.getSelection().toString().trim() || lastSelText;
+
         if (!selText && action !== 'share_joplin') {
+            return;
+        }
+
+        if (!chrome.runtime || !chrome.runtime.id) {
+            alert("我的右键：扩展刚刚刷新过，请按 F5 刷新当前网页即可恢复使用。");
             return;
         }
 
@@ -175,15 +191,29 @@
         }
 
         try {
-            chrome.runtime.sendMessage({ type: 'toolbar_action', action: action, text: selText }).catch(e => {
-                if (e.message.includes("Receiving end does not exist")) {
+            chrome.runtime.sendMessage({ type: 'toolbar_action', action: action, text: selText }).then(res => {
+                if (action === 'copy_merge_add' && res && res.ok) {
+                    if (!res.copied && res.fullText && navigator.clipboard && navigator.clipboard.writeText) {
+                        navigator.clipboard.writeText(res.fullText).catch(() => { });
+                    }
+                    const addBtn = shadow && shadow.getElementById('btn-add');
+                    if (addBtn) {
+                        addBtn.textContent = `已加(${res.count})`;
+                        clearTimeout(addFeedbackTimer);
+                        addFeedbackTimer = setTimeout(() => { addBtn.textContent = 'Add'; }, 1200);
+                    }
+                }
+            }).catch(e => {
+                if (e && e.message && e.message.includes("Receiving end does not exist")) {
                     // Service worker 暂未启动，忽略——点击右键菜单也能触发
-                } else if (e.message.includes("Extension context invalidated")) {
-                    alert("我的右键：扩展已更新，请刷新当前网页后重试。");
+                } else if (e && e.message && e.message.includes("Extension context invalidated")) {
+                    alert("我的右键：扩展刚刚刷新过，请按 F5 刷新当前网页即可恢复使用。");
                 }
             });
         } catch (e) {
-            // 同步错误（极少发生）静默忽略
+            if (e && e.message && e.message.includes("Extension context invalidated")) {
+                alert("我的右键：扩展刚刚刷新过，请按 F5 刷新当前网页即可恢复使用。");
+            }
         }
         if (action !== 'copy_merge_add') hideToolbar();
     }
@@ -195,6 +225,7 @@
     }
 
     function hideToolbar() {
+        lastSelText = '';
         if (!toolbar) return;
         const container = toolbar.parentNode.host;
         if (container) container.style.display = 'none';
@@ -204,10 +235,10 @@
     function showToolbar(x, y) {
         if (!toolbar) createToolbar();
         if (!toolbar) return; // 创建失败则返回
-        
+
         const container = toolbar.parentNode.host;
         if (!container) return;
-        
+
         container.style.display = 'block';
         // 按工具栏实际宽度收敛左右位置，按钮增多后也不会被屏幕右边缘裁切
         const width = toolbar.getBoundingClientRect().width || 360;
@@ -218,24 +249,25 @@
     }
 
     // 监听选中事件
-    document.addEventListener('mouseup', function(e) {
+    document.addEventListener('mouseup', function (e) {
         // 只处理左键松开
         if (e.button !== 0) return;
+
+        // 点击悬浮工具栏本身时不重新定位或隐藏
+        if (toolbar && e.composedPath().includes(toolbar.parentNode.host)) return;
 
         const selection = window.getSelection();
         const selText = selection.toString().trim();
 
         if (selText.length > 0 && !selection.isCollapsed) {
+            lastSelText = selText;
             const range = selection.getRangeAt(0);
             const rect = range.getBoundingClientRect();
             // 在选中文字的中心下方显示，最终边界收敛由 showToolbar 按实际宽度处理
             const left = rect.left + (rect.width / 2) - 120;
             showToolbar(left, rect.bottom);
         } else {
-            // 如果点击的不是工具栏本身且没有选中文字，则隐藏
-            if (toolbar && !e.composedPath().includes(toolbar.parentNode.host)) {
-                hideToolbar();
-            }
+            hideToolbar();
         }
     });
 
